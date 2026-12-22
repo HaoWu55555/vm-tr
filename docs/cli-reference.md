@@ -8,7 +8,8 @@
 | `vm-tr pull IMAGE [OUT.vmtr] [--size SIZE]` | Pull a `linux/arm64` OCI image from Docker Hub / GHCR directly into a `.vmtr` VM (zero Docker). |
 | `vm-tr import RAW.img FILE` | Pack a raw disk image into `.vmtr` (skips zero blocks, marks `imported`). |
 | `vm-tr export FILE RAW.img [GEN\|MARK]` | Export the head root (or a specific generation/mark) to a sparse raw image. |
-| `vm-tr run FILE [OPTIONS]` | Boot the VM (`--cpus`, `--memory`, `--port H:G`, `--mount HOST:GUEST[:ro]`, `--headless`, `--cmdline`, `--restore-state`, `--kernel`, `--initrd`). |
+| `vm-tr run FILE [OPTIONS]` | Boot the VM (`--cpus`, `--memory`, `--port H:G`, `--mount HOST:GUEST[:ro]`, `--headless`, `--host-loopback`, `--mac`, `--stop-timeout`, `--cmdline`, `--restore-state`, `--kernel`, `--initrd`). |
+| `vm-tr run [FILE] --disk RAW.img[:ro]...` | Attach raw images as virtio disks, with or without a `.vmtr` file (see [Raw Disks](#raw-disks-and-your-own-init)). |
 | `vm-tr exec FILE [--] CMD...` | Execute a command inside a running VM over `vsock` (streams output and propagates exit code). |
 | `vm-tr cp SRC DST` | Copy a file between host and running VM over `vsock` (`LOCAL VM.vmtr:GUEST` or `VM.vmtr:GUEST LOCAL`). |
 | `vm-tr status FILE` | Show running/stopped state (and PID), head root/mark, root count, and on-disk vs. apparent size. |
@@ -58,6 +59,29 @@ vm-tr exec dev.vmtr -- ls -la /work
 vm-tr cp ./script.sh dev.vmtr:/root/script.sh
 vm-tr cp dev.vmtr:/root/output.txt ./output.txt
 ```
+
+### Raw Disks and Your Own Init
+
+`--disk RAW.img[:ro]` (repeatable) attaches a raw image as it is, with no conversion: `/dev/vda`, `/dev/vdb`, … in
+order. A guest flush reaches the drive (`F_FULLFSYNC`). `mark` and the other `.vmtr`
+commands leave these images alone. Without a `.vmtr` FILE the first disk is the root:
+
+```bash
+vm-tr run --disk rootfs.raw --headless        # stop it with SIGTERM: there is no FILE.ctl control socket
+```
+
+`--init SCRIPT` runs a script of yours, from a `--mount`, as PID 1 in the initrd instead of booting a root. It mounts
+what it needs (`virtio_blk`, `ext4`, `overlay` and `virtiofs` are loaded, busybox is `/bin/busybox`) and powers off:
+
+```bash
+vm-tr run --disk os.raw:ro --disk data.raw --mount "$PWD/ctl:/ctl" --init /ctl/init.sh
+```
+
+| Option | |
+|---|---|
+| `--stop-timeout SECONDS` | How long a stop may take before the VM is cut off (default 3; 0: no limit). With `--init`, the script gets the `SIGTERM` and powers off itself; otherwise the agent powers off after at most 2 s. |
+| `--host-loopback` | `10.0.2.2` in the guest is this Mac's `127.0.0.1`, any TCP port. Off by default: it opens the Mac's local services to the guest. |
+| `--mac ADDR` | A fixed MAC address, so the guest keeps its IP address. By default each boot gets a new one, and macOS holds each lease for a day. |
 
 ---
 

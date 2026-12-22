@@ -25,10 +25,12 @@ macOS Host (Swift + Virtualization.framework)           ARM64 Linux Guest
 
 ### Boot Flow (~0.3s Cold Boot)
 1. `VMM.swift` opens the `.vmtr` file (acquiring an exclusive `flock`), starts the local Unix control socket (`<file>.ctl`), binds any `--port` TCP listeners, attaches any `--mount` VirtioFS shares, and starts `VZVirtualMachine`.
-2. Inside `initrd.img`, `/init` loads `virtio_console`, `vmw_vsock_virtio_transport`, `nbd`, `ext4`, and `virtiofs`.
+2. Inside `initrd.img`, `/init` loads `virtio-rng`, `virtio_console`, `virtio_blk`, `overlay`, `vmw_vsock_virtio_transport`, `nbd`, `ext4`, and `virtiofs`.
 3. `/sbin/vmtr-agent` daemonizes on `AF_VSOCK` port `10810`.
 4. `/sbin/vsock-nbd` connects to host `vsock:10809`, performs the NBD fixed-newstyle handshake (`NBD_OPT_GO`), and attaches `/dev/nbd0`.
 5. `/init` mounts `/dev/nbd0` on `/newroot`, mounts any `vmtr.mount=TAG:PATH` VirtioFS shares from `/proc/cmdline`, and calls `exec switch_root /newroot /sbin/init`.
+
+Without a `.vmtr` file steps 4 and 5 use `/dev/vda` (`vmtr.root=`), the first `--disk`. With `--init` (`vmtr.init=`), `/init` mounts the shares and `exec`s that script instead of step 5.
 
 ---
 
@@ -58,3 +60,10 @@ Inspired by [`pgtr-file`](https://github.com/swuecho/pgtr-file):
 | `0x04` `CMD_EXEC` | `[0x04, 0x00, len_hi, len_lo]` | Reads `len`-byte shell command, forks + `chroot("/proc/1/root")`, runs `/bin/sh -c`, streams `[0x01, hi, lo] + bytes`, ends with `[0x00, exit_code, 0x00]`. |
 | `0x05` `CMD_WRITE_FILE` | `[0x05, 0x00, plen_hi, plen_lo]` | Reads `plen`-byte path + 8-byte BE size + raw bytes, writes inside `/proc/1/root` (creating parent dirs), `fsync`s, replies `0x00`/`0x01`. |
 | `0x06` `CMD_READ_FILE` | `[0x06, 0x00, plen_hi, plen_lo]` | Reads `plen`-byte path inside `/proc/1/root`, replies `0x00` + 8-byte BE size + raw bytes, or `0x01`. |
+| `0x07` `CMD_TCP_FRAMED` | `[0x07, 0x00, port_hi, port_lo]` | Like `0x01`, but each relayed chunk is preceded by its length (4 bytes, BE) and length 0 ends a direction. `--port` and `--host-loopback` use it, so the end of a stream does not depend on a vsock half-close. |
+| `0x08` `CMD_SET_CLOCK` | `[0x08, 0x00, 0x00, 0x00]` | Reads 8 bytes (BE ns since 1970) and sets the clock. The host sends it every 10 s and right after a wake. |
+
+`[0x02, 0x01, 0x00, 0x00]` only sends `SIGTERM` to PID 1, which powers off itself (`--init`).
+
+With `--host-loopback` the agent also takes the guest's TCP connections to `10.0.2.2` (a BPF `sk_lookup` program hands it
+every port) and passes each to the host on `vsock:10811`, with a `0x07` header; the host connects to its `127.0.0.1`.

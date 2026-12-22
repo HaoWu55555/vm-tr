@@ -183,7 +183,7 @@ mkdir -p "$IR/bin" "$IR/sbin" "$IR/proc" "$IR/sys" "$IR/dev" "$IR/newroot" "$IR/
 cp /bin/busybox.static "$IR/bin/busybox"
 cp /tmp/vsock-nbd "$IR/sbin/vsock-nbd"
 cp /tmp/vmtr-agent "$IR/sbin/vmtr-agent"
-for cmd in sh mount umount mkdir sleep switch_root modprobe insmod ls cat dmesg poweroff echo tar gzip gunzip find rm cp mv sed awk grep ln chmod touch sync ip udhcpc; do
+for cmd in sh mount umount mkdir sleep switch_root modprobe insmod ls cat dmesg poweroff echo tar gzip gunzip find rm cp mv sed awk grep ln chmod touch sync ip udhcpc chroot hostname; do
   ln -s busybox "$IR/bin/$cmd"
 done
 
@@ -198,7 +198,7 @@ done
 
 # Copy kernel modules needed for vsock + nbd + ext4 + virtiofs + virtio_net
 cp /lib/modules/$KVER/modules.* "$IR/lib/modules/$KVER/" 2>/dev/null || true
-for sub in kernel/drivers/block/nbd* kernel/net/vmw_vsock kernel/net/packet kernel/drivers/virtio kernel/drivers/char/virtio_console* kernel/drivers/net/virtio_net* kernel/drivers/net/net_failover* kernel/net/core/failover* kernel/fs/ext4 kernel/fs/jbd2 kernel/fs/mbcache* kernel/fs/fuse kernel/lib/crc* kernel/crypto/crc*; do
+for sub in kernel/drivers/block/nbd* kernel/drivers/block/virtio_blk* kernel/drivers/char/hw_random/rng-core* kernel/drivers/char/hw_random/virtio-rng* kernel/net/vmw_vsock kernel/net/packet kernel/drivers/virtio kernel/drivers/char/virtio_console* kernel/drivers/net/virtio_net* kernel/drivers/net/net_failover* kernel/net/core/failover* kernel/fs/ext4 kernel/fs/overlayfs kernel/fs/jbd2 kernel/fs/mbcache* kernel/fs/fuse kernel/lib/crc* kernel/crypto/crc*; do
   for p in /lib/modules/$KVER/$sub; do
     if [ -e "$p" ]; then
       rel=${p#/lib/modules/$KVER/}
@@ -216,7 +216,11 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 
+# First: without the host's entropy the kernel can take ~10 s to have any, and programs wait for it.
+modprobe virtio-rng 2>/dev/null || true
 modprobe virtio_console 2>/dev/null || true
+modprobe virtio_blk 2>/dev/null || true
+modprobe overlay 2>/dev/null || true
 modprobe vmw_vsock_virtio_transport 2>/dev/null || true
 modprobe nbd max_part=8
 modprobe crc32c_generic 2>/dev/null || true
@@ -225,30 +229,49 @@ modprobe virtiofs 2>/dev/null || true
 modprobe virtio_net 2>/dev/null || true
 modprobe af_packet 2>/dev/null || true
 
-/sbin/vmtr-agent
-/sbin/vsock-nbd /dev/nbd0 10809
-while [ "$(cat /sys/block/nbd0/size 2>/dev/null)" = "0" ]; do sleep 0.05; done
-
-# Check for one-shot OCI builder mode (vmtr.build=/work/build.sh)
+# vmtr.root=DEV: the root disk (default: the .vmtr file, over NBD); vmtr.build=SCRIPT: one-shot OCI builder;
+# vmtr.init=SCRIPT: runs as PID 1 here, with no root mounted (vm-tr run --init).
+ROOT_DEV=/dev/nbd0
 BUILD_SCRIPT=""
+INIT_SCRIPT=""
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
+    vmtr.root=*) ROOT_DEV="${arg#vmtr.root=}" ;;
     vmtr.build=*) BUILD_SCRIPT="${arg#vmtr.build=}" ;;
+    vmtr.init=*) INIT_SCRIPT="${arg#vmtr.init=}" ;;
   esac
 done
 
-if [ -n "$BUILD_SCRIPT" ]; then
+# mount_shares ROOT: the --mount folders, under ROOT.
+mount_shares() {
   for arg in $(cat /proc/cmdline); do
     case "$arg" in
       vmtr.mount=*)
         spec="${arg#vmtr.mount=}"
         tag="${spec%%:*}"
         gpath="${spec#*:}"
-        mkdir -p "$gpath"
-        mount -t virtiofs "$tag" "$gpath"
+        mkdir -p "$1$gpath"
+        mount -t virtiofs "$tag" "$1$gpath" || echo "[init] virtiofs mount failed: $tag -> $gpath"
         ;;
     esac
   done
+}
+
+/sbin/vmtr-agent
+if [ "$ROOT_DEV" = /dev/nbd0 ]; then
+  /sbin/vsock-nbd /dev/nbd0 10809
+  while [ "$(cat /sys/block/nbd0/size 2>/dev/null)" = "0" ]; do sleep 0.05; done
+fi
+
+if [ -n "$INIT_SCRIPT" ]; then
+  mount_shares ""
+  [ -r "$INIT_SCRIPT" ] && exec sh "$INIT_SCRIPT"
+  echo "[init] cannot read $INIT_SCRIPT"
+  poweroff -f
+fi
+
+if [ -n "$BUILD_SCRIPT" ]; then
+  mount_shares ""
   sh "$BUILD_SCRIPT"
   RC=$?
   sync
@@ -256,18 +279,8 @@ if [ -n "$BUILD_SCRIPT" ]; then
   poweroff -f
 fi
 
-mount -t ext4 /dev/nbd0 /newroot
-for arg in $(cat /proc/cmdline); do
-  case "$arg" in
-    vmtr.mount=*)
-      spec="${arg#vmtr.mount=}"
-      tag="${spec%%:*}"
-      gpath="${spec#*:}"
-      mkdir -p "/newroot$gpath"
-      mount -t virtiofs "$tag" "/newroot$gpath" || echo "[init] virtiofs mount failed: $tag -> $gpath"
-      ;;
-  esac
-done
+mount -t ext4 "$ROOT_DEV" /newroot || mount -t ext4 -o ro "$ROOT_DEV" /newroot
+mount_shares /newroot
 exec switch_root /newroot /sbin/init
 EOF
 chmod +x "$IR/init"
