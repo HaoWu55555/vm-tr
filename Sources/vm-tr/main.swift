@@ -1,4 +1,5 @@
 import Foundation
+import Virtualization
 import CVMtr
 
 let vmtrVersion = "0.4.0"
@@ -165,7 +166,9 @@ func printUsage() -> Never {
            vm-tr pull IMAGE [OUT.vmtr] [--size SIZE] [--kernel VMLINUZ] [--initrd INITRD]
            vm-tr import RAW.img FILE
            vm-tr export FILE RAW.img [GEN|MARK]
-           vm-tr run FILE [--kernel VMLINUZ] [--initrd INITRD] [--cpus N] [--memory MB] [--port HOST:GUEST]... [--mount HOST:GUEST[:ro]]... [--headless] [--cmdline STR] [--restore-state]
+           vm-tr run FILE [--kernel VMLINUZ] [--initrd INITRD] [--cpus N] [--memory MB] [--port HOST:GUEST]... [--mount HOST:GUEST[:ro]]... [--disk RAW.img[:ro]]...
+                          [--init GUEST_PATH] [--host-loopback] [--mac ADDR] [--stop-timeout SECONDS] [--headless] [--cmdline STR] [--restore-state]
+           vm-tr run --disk RAW.img[:ro] [OPTIONS]   (no .vmtr file: boots the first raw disk, or --init)
            vm-tr exec FILE [--] COMMAND...
            vm-tr cp SRC DST             (LOCAL VM.vmtr:GUEST_PATH or VM.vmtr:GUEST_PATH LOCAL)
            vm-tr status FILE
@@ -570,7 +573,7 @@ case "cp":
     }
 
 case "run":
-    let file = args[2]
+    let file: String? = args[2].hasPrefix("-") ? nil : args[2]
     var kernel: String?
     var initrd: String?
     var cmdline = "console=hvc0 root=/dev/nbd0 rw"
@@ -580,7 +583,12 @@ case "run":
     var headless = false
     var portForwards: [PortForward] = []
     var mounts: [DirectoryMount] = []
-    var i = 3
+    var disks: [RawDisk] = []
+    var initScript: String?
+    var hostLoopback = false
+    var macAddress: String?
+    var stopTimeout = 3.0
+    var i = file == nil ? 2 : 3
     while i < args.count {
         switch args[i] {
         case "--kernel":
@@ -621,6 +629,26 @@ case "run":
             let ro = (parts.count == 3 && parts[2] == "ro")
             mounts.append(DirectoryMount(hostPath: absHost, guestPath: guestPath, readOnly: ro, tag: "vmtr\(mounts.count)"))
             i += 2
+        case "--disk":
+            guard i + 1 < args.count else { die("--disk needs RAW.img[:ro]") }
+            let ro = args[i + 1].hasSuffix(":ro")
+            let path = ro ? String(args[i + 1].dropLast(3)) : args[i + 1]
+            guard FileManager.default.fileExists(atPath: path) else { die("--disk image does not exist: \(path)") }
+            disks.append(RawDisk(path: path, readOnly: ro))
+            i += 2
+        case "--init":
+            guard i + 1 < args.count, args[i + 1].hasPrefix("/"), !args[i + 1].contains(" ") else {
+                die("--init needs the script's absolute path in the guest, inside a --mount")
+            }
+            initScript = args[i + 1]; i += 2
+        case "--host-loopback":
+            hostLoopback = true; i += 1
+        case "--mac":
+            guard i + 1 < args.count, VZMACAddress(string: args[i + 1]) != nil else { die("--mac needs an address like 02:00:00:00:00:01") }
+            macAddress = args[i + 1]; i += 2
+        case "--stop-timeout":
+            guard i + 1 < args.count, let v = Double(args[i + 1]), v >= 0 else { die("--stop-timeout needs seconds (0: no limit)") }
+            stopTimeout = v; i += 2
         case "--headless":
             headless = true; i += 1
         case "--restore-state":
@@ -629,7 +657,11 @@ case "run":
             die("unknown option \(args[i])")
         }
     }
-    if let reply = sendControl(file, command: "PING")?.trimmingCharacters(in: .whitespacesAndNewlines),
+    if file == nil {
+        if disks.isEmpty { die("run needs a .vmtr FILE or at least one --disk") }
+        if restoreState { die("--restore-state needs a .vmtr FILE") }
+    }
+    if let file = file, let reply = sendControl(file, command: "PING")?.trimmingCharacters(in: .whitespacesAndNewlines),
        reply.hasPrefix("OK") {
         let detail = reply.dropFirst(2).trimmingCharacters(in: .whitespaces)
         let info = detail.isEmpty ? "" : " (\(detail))"
@@ -651,7 +683,12 @@ case "run":
         restoreState: restoreState,
         headless: headless,
         portForwards: portForwards,
-        mounts: mounts
+        mounts: mounts,
+        disks: disks,
+        initScript: initScript,
+        hostLoopback: hostLoopback,
+        macAddress: macAddress,
+        stopTimeout: stopTimeout
     )
     do {
         let runner = try VTRunner(cfg: cfg)

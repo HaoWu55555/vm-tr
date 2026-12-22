@@ -14,8 +14,15 @@ struct DirectoryMount {
     let tag: String
 }
 
+/// A raw disk image attached as a virtio block device (/dev/vda, vdb, … in order).
+struct RawDisk {
+    let path: String
+    let readOnly: Bool
+}
+
 struct VMRunConfig {
-    let vmtrPath: String
+    /// nil: no .vmtr file, only `disks`.
+    let vmtrPath: String?
     let kernelPath: String
     let initrdPath: String?
     let cmdline: String
@@ -26,6 +33,13 @@ struct VMRunConfig {
     let headless: Bool
     let portForwards: [PortForward]
     let mounts: [DirectoryMount]
+    let disks: [RawDisk]
+    /// A script in a mount that the initrd runs as PID 1; it mounts what it needs and powers off.
+    let initScript: String?
+    let hostLoopback: Bool
+    let macAddress: String?
+    /// Seconds a stop may take before the VM is cut off; 0: no limit.
+    let stopTimeout: Double
 }
 
 /// Bridges incoming vsock connections on `nbdPort` to `vmtr_nbd_serve`.
@@ -57,16 +71,19 @@ final class NBDVsockDelegate: NSObject, VZVirtioSocketListenerDelegate {
 }
 
 /// Manages a running Linux VM backed by a single .vmtr CoW file over vsock/NBD,
-/// plus a local Unix control socket (`<file>.ctl`) for live `MARK` / `STOP`.
+/// plus a local Unix control socket (`<file>.ctl`) for live `MARK` / `STOP`; or by raw disks only,
+/// with no control socket (SIGTERM stops it).
 final class VTRunner: NSObject, VZVirtualMachineDelegate {
     private let cfg: VMRunConfig
-    private let store: OpaquePointer
+    private let store: OpaquePointer?
     private let vmQueue = DispatchQueue(label: "vmtr.vz.queue")
     private var vm: VZVirtualMachine!
     private var nbdDelegate: NBDVsockDelegate!
     private var nbdListener: VZVirtioSocketListener!
     private var ctlFD: Int32 = -1
-    private var ctlPath: String
+    private var ctlPath: String?
+    private let loopback = HostLoopback()
+    private var clockTimer: DispatchSourceTimer?
     private var fwdFDs: [Int32] = []
     private var origTermios = termios()
     private var rawModeEnabled = false
@@ -76,9 +93,14 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
 
     init(cfg: VMRunConfig) throws {
         self.cfg = cfg
-        self.ctlPath = cfg.vmtrPath + ".ctl"
+        self.ctlPath = cfg.vmtrPath.map { $0 + ".ctl" }
+        guard let vmtrPath = cfg.vmtrPath else {
+            self.store = nil
+            super.init()
+            return
+        }
         var errBuf = [CChar](repeating: 0, count: 256)
-        guard let s = vmtr_open(cfg.vmtrPath, 0, &errBuf, errBuf.count) else {
+        guard let s = vmtr_open(vmtrPath, 0, &errBuf, errBuf.count) else {
             throw NSError(domain: "vm-tr", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: String(cString: errBuf)
             ])
@@ -97,8 +119,8 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             close(ctlFD)
             ctlFD = -1
         }
-        unlink(ctlPath)
-        vmtr_close(store)
+        if let ctlPath = ctlPath { unlink(ctlPath) }
+        if let store = store { vmtr_close(store) }
     }
 
     deinit {
@@ -145,8 +167,17 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             fsDevices.append(fsDev)
             fullCmdline += " vmtr.mount=\(m.tag):\(m.guestPath)"
         }
+        if cfg.vmtrPath == nil { fullCmdline += " vmtr.root=/dev/vda" }
+        if let script = cfg.initScript { fullCmdline += " vmtr.init=\(script)" }
+        if cfg.hostLoopback { fullCmdline += " vmtr.host_loopback" }
         boot.commandLine = fullCmdline
         config.bootLoader = boot
+        // .full: a guest flush is an F_FULLFSYNC, so what the guest has synced survives a power cut.
+        // .cached: .automatic is reported to corrupt ext4 in other tools built on this framework.
+        config.storageDevices = try cfg.disks.map {
+            VZVirtioBlockDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(
+                url: URL(fileURLWithPath: $0.path), readOnly: $0.readOnly, cachingMode: .cached, synchronizationMode: .full))
+        }
         if !fsDevices.isEmpty {
             config.directorySharingDevices = fsDevices
         }
@@ -169,6 +200,7 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
 
         let net = VZVirtioNetworkDeviceConfiguration()
         net.attachment = VZNATNetworkDeviceAttachment()
+        if let mac = cfg.macAddress, let address = VZMACAddress(string: mac) { net.macAddress = address }
         config.networkDevices = [net]
 
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
@@ -179,6 +211,7 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
     }
 
     private func startControlSocket() {
+        guard let ctlPath = ctlPath else { return }
         unlink(ctlPath)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
@@ -482,7 +515,8 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             if let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice {
                 sockDev.connect(toPort: 10810) { res in
                     if case .success(let conn) = res {
-                        var hdr: [UInt8] = [0x02, 0x00, 0x00, 0x00]
+                        // With --init, PID 1 powers off itself once it is done.
+                        var hdr: [UInt8] = [0x02, self.cfg.initScript == nil ? 0x00 : 0x01, 0x00, 0x00]
                         _ = write(conn.fileDescriptor, &hdr, 4)
                         var ack: UInt8 = 0
                         _ = read(conn.fileDescriptor, &ack, 1)
@@ -492,16 +526,18 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             }
             _ = try? self.vm.requestStop()
             // 2. Fallback if guest has no agent / is hung: pause, commit root, stop.
-            self.vmQueue.asyncAfter(deadline: .now() + 3.0) {
+            guard self.cfg.stopTimeout > 0 else { return }
+            self.vmQueue.asyncAfter(deadline: .now() + self.cfg.stopTimeout) {
                 self.vm.pause { _ in
                     var gen: UInt64 = 0
                     var errBuf = [CChar](repeating: 0, count: 256)
-                    if vmtr_commit(self.store, "", nil, 0, &gen, &errBuf, errBuf.count) == 0 {
+                    if let store = self.store, vmtr_commit(store, "", nil, 0, &gen, &errBuf, errBuf.count) == 0 {
                         fputs("vm-tr: committed root \(gen) on stop\n", stderr)
                     }
                     self.vm.stop { _ in
                         self.cleanup()
-                        exit(0)
+                        if self.store == nil { fputs("vm-tr: the guest did not stop in time; cut off\n", stderr) }
+                        exit(self.store == nil ? 1 : 0)
                     }
                 }
             }
@@ -653,12 +689,11 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
                 }
             }
             guard rc == 0, Darwin.listen(lfd, 64) == 0 else {
-                fputs("vm-tr: warning: could not bind 127.0.0.1:\(pf.hostPort)\n", stderr)
-                close(lfd)
-                continue
+                cleanup()
+                die("could not bind 127.0.0.1:\(pf.hostPort)")
             }
             fwdFDs.append(lfd)
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            Thread.detachNewThread { [weak self] in
                 while let self = self {
                     let cfd = accept(lfd, nil, nil)
                     if cfd < 0 { break }
@@ -671,79 +706,76 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
     private func bridgeTCPToVsock(tcpFD: Int32, guestPort: UInt32) {
         var one: Int32 = 1
         setsockopt(tcpFD, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(tcpFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         vmQueue.async {
-            guard let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice else {
-                close(tcpFD)
+            guard let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice, self.vm.state == .running else {
+                resetTCP(tcpFD)
                 return
             }
             // Connect to the built-in initrd vmtr-agent on vsock port 10810.
             sockDev.connect(toPort: 10810) { result in
-                switch result {
-                case .failure:
-                    close(tcpFD)
-                case .success(let conn):
-                    let vfd = dup(conn.fileDescriptor)
-                    guard vfd >= 0 else { close(tcpFD); return }
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        // Send 4-byte CMD_TCP_CONNECT header [0x01, 0x00, port_hi, port_lo]
-                        var hdr: [UInt8] = [
-                            0x01, 0x00,
-                            UInt8((guestPort >> 8) & 0xff),
-                            UInt8(guestPort & 0xff)
-                        ]
-                        var ack: UInt8 = 1
-                        guard write(vfd, &hdr, 4) == 4,
-                              read(vfd, &ack, 1) == 1,
-                              ack == 0 else {
-                            withExtendedLifetime(conn) {
-                                close(tcpFD)
-                                close(vfd)
-                            }
-                            return
-                        }
-                        let pump: (Int32, Int32, DispatchGroup) -> Void = { src, dst, grp in
-                            DispatchQueue.global(qos: .userInitiated).async {
-                                var buf = [UInt8](repeating: 0, count: 65536)
-                                while true {
-                                    let n = read(src, &buf, buf.count)
-                                    if n <= 0 { break }
-                                    var off = 0
-                                    while off < n {
-                                        let w = buf.withUnsafeBytes { ptr in
-                                            write(dst, ptr.baseAddress!.advanced(by: off), n - off)
-                                        }
-                                        if w <= 0 { off = n; break }
-                                        off += w
-                                    }
-                                }
-                                shutdown(dst, SHUT_WR)
-                                grp.leave()
-                            }
-                        }
-                        let grp = DispatchGroup()
-                        grp.enter(); grp.enter()
-                        pump(tcpFD, vfd, grp)
-                        pump(vfd, tcpFD, grp)
-                        grp.notify(queue: DispatchQueue.global(qos: .utility)) {
-                            withExtendedLifetime(conn) {
-                                close(tcpFD)
-                                close(vfd)
-                            }
-                        }
+                guard case .success(let conn) = result else {
+                    resetTCP(tcpFD)
+                    return
+                }
+                // A thread of its own: blocking relays on a dispatch queue stop at its 64 threads.
+                Thread.detachNewThread {
+                    let vfd = conn.fileDescriptor
+                    let hdr: [UInt8] = [
+                        0x07, 0x00,
+                        UInt8((guestPort >> 8) & 0xff),
+                        UInt8(guestPort & 0xff)
+                    ]
+                    var ack: UInt8 = 1
+                    if write(vfd, hdr, 4) == 4, read(vfd, &ack, 1) == 1, ack == 0 {
+                        relayFramed(tcp: tcpFD, vsock: vfd)
+                        close(tcpFD)
+                    } else {
+                        resetTCP(tcpFD)
                     }
+                    conn.close()
                 }
             }
         }
     }
 
+    /// The guest's clock stands still while the Mac sleeps. Sends the Mac's time every 10 s, and within
+    /// about a second of the wall clock moving against uptime (a wake, or a changed clock).
+    private func startClockSync() {
+        let timer = DispatchSource.makeTimerSource(queue: vmQueue)
+        var synced = Int64.min
+        var ticks = 0
+        timer.schedule(deadline: .now(), repeating: 1, leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            let offset = Int64(clock_gettime_nsec_np(CLOCK_REALTIME)) - Int64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+            ticks += 1
+            guard ticks % 10 == 0 || synced == .min || abs(offset - synced) > 20_000_000 else { return }
+            guard let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice, self.vm.state == .running else { return }
+            sockDev.connect(toPort: 10810) { result in
+                guard case .success(let conn) = result else { return } // not up yet: the next tick
+                let ns = clock_gettime_nsec_np(CLOCK_REALTIME)
+                let msg: [UInt8] = [0x08, 0x00, 0x00, 0x00] + (0..<8).map { UInt8(truncatingIfNeeded: ns >> (56 - 8 * $0)) }
+                if write(conn.fileDescriptor, msg, msg.count) == msg.count { synced = offset }
+                conn.close()
+            }
+        }
+        timer.resume()
+        clockTimer = timer
+    }
+
     func run() throws {
+        signal(SIGPIPE, SIG_IGN)
+        for disk in cfg.disks where !disk.readOnly { waitUntilReleased(disk.path) }
         let config = try buildConfiguration()
         self.vm = VZVirtualMachine(configuration: config, queue: vmQueue)
         self.vm.delegate = self
 
-        self.nbdDelegate = NBDVsockDelegate(store: store)
-        self.nbdListener = VZVirtioSocketListener()
-        self.nbdListener.delegate = self.nbdDelegate
+        if let store = store {
+            self.nbdDelegate = NBDVsockDelegate(store: store)
+            self.nbdListener = VZVirtioSocketListener()
+            self.nbdListener.delegate = self.nbdDelegate
+        }
 
         startControlSocket()
         startPortForwards()
@@ -752,35 +784,32 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             enableRawTerminal()
         }
 
-        let doneSem = DispatchSemaphore(value: 0)
-        var startError: Error?
+        let failed: (Error) -> Void = { err in
+            self.cleanup()
+            die(err.localizedDescription)
+        }
 
         vmQueue.async {
             if let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice {
-                sockDev.setSocketListener(self.nbdListener, forPort: self.cfg.nbdPort)
+                if self.store != nil { sockDev.setSocketListener(self.nbdListener, forPort: self.cfg.nbdPort) }
+                if self.cfg.hostLoopback { self.loopback.listen(on: sockDev) }
             }
+            self.startClockSync()
 
-            if self.cfg.restoreState {
+            if self.cfg.restoreState, let store = self.store {
                 var ptr: UnsafeMutablePointer<UInt8>?
                 var len: Int = 0
                 var errBuf = [CChar](repeating: 0, count: 256)
-                if vmtr_read_head_state(self.store, &ptr, &len, &errBuf, errBuf.count) == 0,
+                if vmtr_read_head_state(store, &ptr, &len, &errBuf, errBuf.count) == 0,
                    let p = ptr, len > 0 {
                     let tmpURL = URL(fileURLWithPath: "/tmp/vmtr-restore-\(getpid()).vzsave")
                     let data = Data(bytesNoCopy: p, count: len, deallocator: .free)
                     try? data.write(to: tmpURL)
                     self.vm.restoreMachineStateFrom(url: tmpURL) { err in
                         try? FileManager.default.removeItem(at: tmpURL)
-                        if let err = err {
-                            startError = err
-                            doneSem.signal()
-                            return
-                        }
+                        if let err = err { return failed(err) }
                         self.vm.resume { rres in
-                            if case .failure(let rerr) = rres {
-                                startError = rerr
-                                doneSem.signal()
-                            }
+                            if case .failure(let rerr) = rres { failed(rerr) }
                         }
                     }
                     return
@@ -788,27 +817,19 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             }
 
             self.vm.start { result in
-                if case .failure(let err) = result {
-                    startError = err
-                    doneSem.signal()
-                }
+                if case .failure(let err) = result { failed(err) }
             }
         }
 
-        // Wait until VM stops or fails to start.
-        if startError == nil {
-            RunLoop.main.run()
-        }
-        if let err = startError {
-            throw err
-        }
+        // Until the VM stops or fails to start: each exits the process.
+        RunLoop.main.run()
     }
 
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         restoreTerminal()
         var gen: UInt64 = 0
         var errBuf = [CChar](repeating: 0, count: 256)
-        if vmtr_commit(store, "", nil, 0, &gen, &errBuf, errBuf.count) == 0 {
+        if let store = store, vmtr_commit(store, "", nil, 0, &gen, &errBuf, errBuf.count) == 0 {
             fputs("\nvm-tr: guest stopped cleanly; committed root \(gen)\n", stderr)
         }
         cleanup()

@@ -14,12 +14,22 @@
  *                                     host sends `plen` path + 8-byte BE size + bytes; reply 0x00/0x01.
  *   [0x06, 0x00, plen_hi, plen_lo] -> read file from guest rootfs:
  *                                     host sends `plen` path; reply 0x00 + 8-byte BE size + bytes, or 0x01.
+ *   [0x07, 0x00, port_hi, port_lo] -> like 0x01, but the relayed bytes are framed (see relay_framed).
+ *   [0x08, 0x00, 0x00,    0x00]    -> set the clock: host sends 8 bytes, BE ns since 1970; no reply.
+ *
+ * Shutdown with 0x01 as its second byte only sends SIGTERM to PID 1, which then powers off itself
+ * (vm-tr run --init).
+ *
+ * With vmtr.host_loopback on the kernel command line, TCP connections to 10.0.2.2 are passed to the
+ * host's 127.0.0.1, same port: the agent connects to the host's vsock port 10811 and sends the 0x07 header.
  */
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/bpf.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -27,6 +37,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,7 +46,10 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <linux/vm_sockets.h>
 #include <unistd.h>
 
@@ -46,6 +60,10 @@
 #define CMD_EXEC			0x04u
 #define CMD_WRITE_FILE		0x05u
 #define CMD_READ_FILE		0x06u
+#define CMD_TCP_FRAMED		0x07u
+#define CMD_SET_CLOCK		0x08u
+#define VMTR_LOOPBACK_PORT	10811u
+#define FRAME_MAX			65536
 
 #define MAX_ACTIVE_CONNS	256
 #define BUF_SZ				32768
@@ -292,6 +310,275 @@ write_exact(int fd, const void *buf, size_t n)
 		p += w;
 		n -= (size_t) w;
 	}
+	return 0;
+}
+
+struct relay
+{
+	int			tcp;
+	int			vsock;
+};
+
+static void
+relay_abort(struct relay *r)
+{
+	shutdown(r->tcp, SHUT_RDWR);
+	shutdown(r->vsock, SHUT_RDWR);
+}
+
+static void *
+relay_send(void *arg)
+{
+	struct relay *r = arg;
+	uint8_t    *buf = malloc(4 + FRAME_MAX);
+
+	while (buf)
+	{
+		ssize_t		n = read(r->tcp, buf + 4, FRAME_MAX);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0)
+			break;
+		uint32_t	len = htonl((uint32_t) n);
+
+		memcpy(buf, &len, 4);
+		if (write_exact(r->vsock, buf, (size_t) n + 4) < 0)
+			break;
+		if (n == 0)
+		{
+			free(buf);
+			return NULL;
+		}
+	}
+	free(buf);
+	relay_abort(r);
+	return NULL;
+}
+
+/*
+ * Relay until both directions have ended. On vsock every chunk is preceded by its length (4 bytes, BE)
+ * and length 0 ends a direction, rather than a vsock half-close: with blocking relays, one right behind
+ * data on its way to the host was seen to get lost, which left the other side waiting for the end.
+ */
+static void
+relay_framed(int tcp, int vsock)
+{
+	struct relay r = {tcp, vsock};
+	uint8_t    *buf = malloc(FRAME_MAX);
+	pthread_t	tid;
+	uint32_t	len;
+
+	if (!buf || pthread_create(&tid, NULL, relay_send, &r) != 0)
+	{
+		free(buf);
+		return;
+	}
+	for (;;)
+	{
+		if (read_exact(vsock, &len, 4) < 0 || (len = ntohl(len)) > FRAME_MAX)
+		{
+			relay_abort(&r);
+			break;
+		}
+		if (len == 0)
+		{
+			shutdown(tcp, SHUT_WR);
+			break;
+		}
+		if (read_exact(vsock, buf, len) < 0 || write_exact(tcp, buf, len) < 0)
+		{
+			relay_abort(&r);
+			break;
+		}
+	}
+	pthread_join(tid, NULL);
+	free(buf);
+}
+
+/* A big difference (the Mac slept) is one step; a small one is slewed. */
+static void
+set_clock(int64_t ns)
+{
+	struct timespec want = {ns / 1000000000, ns % 1000000000};
+	struct timespec have;
+
+	clock_gettime(CLOCK_REALTIME, &have);
+	int64_t		diff = ns - (have.tv_sec * 1000000000LL + have.tv_nsec);
+
+	if (diff > 100000000 || diff < -100000000)
+		(void) clock_settime(CLOCK_REALTIME, &want);
+	else
+	{
+		struct timeval d = {0, diff / 1000};
+
+		if (d.tv_usec < 0)
+		{
+			d.tv_sec = -1;
+			d.tv_usec += 1000000;
+		}
+		(void) adjtime(&d, NULL);
+	}
+}
+
+/* A guest connection to 10.0.2.2: its local port is the port it asked for. */
+static void *
+handle_loopback(void *arg)
+{
+	int			tfd = (int) (intptr_t) arg;
+	int			vfd = socket(AF_VSOCK, SOCK_STREAM, 0);
+	int			one = 1;
+	struct sockaddr_vm host = {.svm_family = AF_VSOCK,.svm_cid = VMADDR_CID_HOST,.svm_port = VMTR_LOOPBACK_PORT};
+	struct sockaddr_in to;
+	socklen_t	len = sizeof(to);
+	uint8_t		status = 0x01;
+
+	setsockopt(tfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	if (vfd >= 0 && getsockname(tfd, (struct sockaddr *) &to, &len) == 0 &&
+		connect(vfd, (struct sockaddr *) &host, sizeof(host)) == 0)
+	{
+		uint16_t	port = ntohs(to.sin_port);
+		uint8_t		hdr[4] = {CMD_TCP_FRAMED, 0x00, (uint8_t) (port >> 8), (uint8_t) (port & 0xff)};
+
+		if (write_exact(vfd, hdr, 4) < 0 || read_exact(vfd, &status, 1) < 0)
+			status = 0x01;
+	}
+	if (status == 0x00)
+		relay_framed(tfd, vfd);
+	else
+	{
+		/* Nothing listens there: reset instead of a clean close. */
+		struct linger now = {1, 0};
+
+		setsockopt(tfd, SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+	}
+	close(tfd);
+	if (vfd >= 0)
+		close(vfd);
+	return NULL;
+}
+
+static int
+bpf(int cmd, union bpf_attr *attr)
+{
+	return (int) syscall(SYS_bpf, cmd, attr, sizeof(*attr));
+}
+
+#define INSN(c, d, s, o, i) ((struct bpf_insn){.code = c, .dst_reg = d, .src_reg = s, .off = o, .imm = i})
+#define LOAD(d, s, o)	INSN(BPF_LDX | BPF_MEM | BPF_W, d, s, o, 0)
+#define MOV(d, s)		INSN(BPF_ALU64 | BPF_MOV | BPF_X, d, s, 0, 0)
+#define MOVI(d, i)		INSN(BPF_ALU64 | BPF_MOV | BPF_K, d, 0, 0, i)
+#define CALL(f)			INSN(BPF_JMP | BPF_CALL, 0, 0, 0, f)
+
+/*
+ * One listener for every TCP port of 10.0.2.2, which becomes an address of the guest's own: a BPF program
+ * at the kernel's socket lookup hands it each connection to that address. Returns the listener, or -1.
+ */
+static int
+listen_loopback(void)
+{
+	struct sockaddr_in sa = {.sin_family = AF_INET,.sin_addr.s_addr = inet_addr("10.0.2.2")};
+	struct ifreq ifr = {.ifr_name = "lo:1"};
+	int			fd = socket(AF_INET, SOCK_STREAM, 0);
+	int			zero = 0;
+
+	if (fd < 0)
+		return -1;
+	memcpy(&ifr.ifr_addr, &sa, sizeof(sa));
+	if (ioctl(fd, SIOCSIFADDR, &ifr) < 0)
+		return -1;
+	((struct sockaddr_in *) &ifr.ifr_netmask)->sin_addr.s_addr = 0xffffffff;
+	if (ioctl(fd, SIOCSIFNETMASK, &ifr) < 0 ||
+		bind(fd, (struct sockaddr *) &sa, sizeof(sa)) < 0 || listen(fd, 128) < 0)
+		return -1;
+
+	union bpf_attr a = {.map_type = BPF_MAP_TYPE_SOCKMAP,.key_size = 4,.value_size = 8,.max_entries = 1};
+	int			map = bpf(BPF_MAP_CREATE, &a);
+	uint64_t	sock = (uint64_t) fd;
+
+	a = (union bpf_attr) {.map_fd = (uint32_t) map,.key = (uintptr_t) &zero,.value = (uintptr_t) &sock};
+	if (map < 0 || bpf(BPF_MAP_UPDATE_ELEM, &a) < 0)
+		return -1;
+
+	/* if (ctx->local_ip4 == 10.0.2.2 && ctx->protocol == TCP) bpf_sk_assign(ctx, map[0], 0); return SK_PASS; */
+	struct bpf_insn prog[] = {
+		MOV(6, 1),
+		LOAD(2, 6, offsetof(struct bpf_sk_lookup, local_ip4)),
+		INSN(BPF_JMP | BPF_JNE | BPF_K, 2, 0, 16, (int) sa.sin_addr.s_addr),
+		LOAD(2, 6, offsetof(struct bpf_sk_lookup, protocol)),
+		INSN(BPF_JMP | BPF_JNE | BPF_K, 2, 0, 14, IPPROTO_TCP),
+		INSN(BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 0),
+		MOV(2, 10),
+		INSN(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4),
+		INSN(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, map),
+		INSN(0, 0, 0, 0, 0),
+		CALL(BPF_FUNC_map_lookup_elem),
+		INSN(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 7, 0),
+		MOV(7, 0),
+		MOV(1, 6),
+		MOV(2, 7),
+		MOVI(3, 0),
+		CALL(BPF_FUNC_sk_assign),
+		MOV(1, 7),
+		CALL(BPF_FUNC_sk_release),
+		MOVI(0, SK_PASS),
+		INSN(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+	};
+
+	a = (union bpf_attr) {
+		.prog_type = BPF_PROG_TYPE_SK_LOOKUP,.expected_attach_type = BPF_SK_LOOKUP,
+		.insns = (uintptr_t) prog,.insn_cnt = sizeof(prog) / sizeof(*prog),.license = (uintptr_t) "MIT"
+	};
+	int			code = bpf(BPF_PROG_LOAD, &a);
+
+	if (code < 0)
+		return -1;
+	/* The link lives as long as this process keeps it open. */
+	a = (union bpf_attr) {
+		.link_create = {
+			.prog_fd = (uint32_t) code,
+			.target_fd = (uint32_t) open("/proc/self/ns/net", O_RDONLY),
+			.attach_type = BPF_SK_LOOKUP
+		}
+	};
+	return bpf(BPF_LINK_CREATE, &a) < 0 ? -1 : fd;
+}
+
+static void *
+serve_loopback(void *arg)
+{
+	int			lfd = (int) (intptr_t) arg;
+
+	for (;;)
+	{
+		int			cfd = accept(lfd, NULL, NULL);
+		pthread_t	tid;
+
+		if (cfd < 0)
+			usleep(10000);
+		else if (pthread_create(&tid, NULL, handle_loopback, (void *) (intptr_t) cfd) == 0)
+			pthread_detach(tid);
+		else
+			close(cfd);
+	}
+	return NULL;
+}
+
+static int
+cmdline_has(const char *word)
+{
+	char		buf[4096];
+	int			fd = open("/proc/cmdline", O_RDONLY);
+	ssize_t		n = fd < 0 ? -1 : read(fd, buf, sizeof(buf) - 1);
+
+	if (fd >= 0)
+		close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = '\0';
+	for (char *w = strtok(buf, " \n"); w; w = strtok(NULL, " \n"))
+		if (strcmp(w, word) == 0)
+			return 1;
 	return 0;
 }
 
@@ -710,6 +997,8 @@ handle_client(void *arg)
 		atomic_fetch_sub(&active_conns, 1);
 		/* Ask PID 1 to stop cleanly, wait only while other user processes drain (up to 2s), then sync & poweroff. */
 		(void) kill(1, SIGTERM);
+		if (hdr[1] == 0x01)
+			return NULL;
 		for (int i = 0; i < 40; i++)
 		{
 			usleep(50000);
@@ -720,7 +1009,7 @@ handle_client(void *arg)
 		(void) reboot(RB_POWER_OFF);
 		return NULL;
 	}
-	else if (hdr[0] == CMD_TCP_CONNECT)
+	else if (hdr[0] == CMD_TCP_CONNECT || hdr[0] == CMD_TCP_FRAMED)
 	{
 		uint16_t	port = (uint16_t) (((uint16_t) hdr[2] << 8) | hdr[3]);
 		int			tfd = connect_localhost(port);
@@ -738,8 +1027,20 @@ handle_client(void *arg)
 		}
 		status = 0x00;
 		if (write(vfd, &status, 1) == 1)
-			relay_fds(vfd, tfd);
+		{
+			if (hdr[0] == CMD_TCP_FRAMED)
+				relay_framed(tfd, vfd);
+			else
+				relay_fds(vfd, tfd);
+		}
 		close(tfd);
+	}
+	else if (hdr[0] == CMD_SET_CLOCK)
+	{
+		uint8_t		ns[8];
+
+		if (read_exact(vfd, ns, sizeof(ns)) == 0)
+			set_clock((int64_t) get_be64(ns));
 	}
 	else if (hdr[0] == CMD_EXEC)
 	{
@@ -793,6 +1094,11 @@ main(void)
 		return 1;
 	}
 
+	int			loopback_fd = -1;
+
+	if (cmdline_has("vmtr.host_loopback") && (loopback_fd = listen_loopback()) < 0)
+		fprintf(stderr, "[vmtr-agent] no host loopback on 10.0.2.2: %s\n", strerror(errno));
+
 	/* Daemonize so /init can proceed directly to switch_root. */
 	pid_t		pid = fork();
 
@@ -801,6 +1107,14 @@ main(void)
 	if (pid > 0)
 		return 0;
 	setsid();
+
+	if (loopback_fd >= 0)
+	{
+		pthread_t	tid;
+
+		if (pthread_create(&tid, NULL, serve_loopback, (void *) (intptr_t) loopback_fd) == 0)
+			pthread_detach(tid);
+	}
 
 	for (;;)
 	{

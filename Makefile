@@ -28,6 +28,9 @@ test-cli: build
 	$(BIN) fsck "$$TMP/a.vmtr"; \
 	$(BIN) fsck "$$TMP/b.vmtr"; \
 	$(BIN) gc "$$TMP/a.vmtr"; \
+	if $(BIN) run --headless 2>/dev/null; then echo "bad run options were accepted"; exit 1; fi; \
+	if $(BIN) run --disk "$$TMP/none.raw" 2>/dev/null; then echo "bad run options were accepted"; exit 1; fi; \
+	if $(BIN) run "$$TMP/a.vmtr" --mac nonsense 2>/dev/null; then echo "bad run options were accepted"; exit 1; fi; \
 	echo "CLI smoke tests passed!"
 
 dist:
