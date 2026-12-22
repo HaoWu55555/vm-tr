@@ -216,7 +216,7 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 
-# First: without the host's entropy the kernel can take ~10 s to have any, and programs wait for it.
+# First: without entropy from the host the kernel can take ~10 s to have any, and programs wait for it.
 modprobe virtio-rng 2>/dev/null || true
 modprobe virtio_console 2>/dev/null || true
 modprobe virtio_blk 2>/dev/null || true
