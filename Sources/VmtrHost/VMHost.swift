@@ -313,6 +313,24 @@ public final class VMHost {
 
     public func rewind(_ name: String, to gen: Int) throws { try vmtr(["set-head", name, String(gen)]) }
 
+    /// Moves a stopped VM, snapshots included, to the Trash.
+    public func delete(_ name: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = folder + "/" + name
+        // Whatever has the file open holds its lock, also a run without a control socket.
+        let fd = Darwin.open(name, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw VMError(kind: .failed, message: "\(name): \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        guard sessions[key]?.isAlive != true, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            throw VMError(kind: .conflict, message: "\(name) is in use. Stop the VM first.")
+        }
+        do { try FileManager.default.trashItem(at: URL(fileURLWithPath: key), resultingItemURL: nil) } catch {
+            throw VMError(kind: .failed, message: "Could not move \(name) to the Trash: \(error.localizedDescription)")
+        }
+        sessions[key] = nil
+    }
+
     public func exec(_ name: String, _ command: String) throws -> (code: Int, output: String) {
         guard !command.isEmpty, !command.contains("\n") else {
             throw VMError(kind: .invalid, message: "command must be one line")

@@ -68,6 +68,7 @@ final class AppModel: ObservableObject {
     @Published var busy: [String: String] = [:]
     @Published var sheet: Sheet?
     @Published var error: String?
+    @Published var deleting: VMInfo? // waiting for the user to confirm
     private var consoles: [String: Console] = [:] // by session
     private var timers: [Timer] = []
     private var listing = false, sampling = false
@@ -205,6 +206,13 @@ final class AppModel: ObservableObject {
 
     func rewind(_ vm: VMInfo, to root: VMRoot) {
         perform(vm.name, "Rewinding", settled: { _ in true }) { try $0.rewind(vm.name, to: root.gen) }
+    }
+
+    func canDelete(_ vm: VMInfo?) -> Bool { vm.map { $0.state == .stopped && busy[$0.name] == nil } ?? false }
+
+    func delete(_ vm: VMInfo) {
+        if let s = vm.session { consoles[s.id] = nil }
+        perform(vm.name, "Deleting", settled: { _ in true }) { try $0.delete(vm.name) }
     }
 
     /// For sheets, which show the failure themselves. Selects `select` when done.

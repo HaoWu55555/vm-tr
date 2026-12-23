@@ -41,6 +41,9 @@ struct AppCommands: Commands {
             Divider()
             Button("Take Snapshot…") { model.sheet = .snapshot }
                 .keyboardShortcut("s").disabled(!model.canSnapshot)
+            Divider()
+            Button("Move to Trash…") { model.deleting = model.selected }
+                .disabled(!model.canDelete(model.selected))
         }
     }
 }

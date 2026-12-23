@@ -92,7 +92,7 @@ vm-tr run --disk os.raw:ro --disk data.raw --mount "$PWD/ctl:/ctl" --init /ctl/i
 vm-tr ui ~/vms        # the .vmtr files in ~/vms, on http://127.0.0.1:7070
 ```
 
-The page shows each VM's console (boot log included), CPU, memory, network, processes and snapshots, and can create, start, stop, snapshot, branch and rewind VMs.
+The page shows each VM's console (boot log included), CPU, memory, network, processes and snapshots, and can create, start, stop, snapshot, branch, rewind and delete VMs. Deleting moves the `.vmtr` file to the Trash.
 
 - **Consoles:** a VM started from the page has its console there, a terminal you can type in. A VM started elsewhere keeps its console in that terminal; the page shows its usage and runs single commands in it.
 - **Not listed:** VMs run only from raw disks (`vm-tr run --disk`), which have no control socket.

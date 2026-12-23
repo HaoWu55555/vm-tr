@@ -150,6 +150,7 @@ dialog .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2
           <label id="memL">Memory <select id="mem"><option value="512">512 MB</option><option value="1024" selected>1 GB</option><option value="2048">2 GB</option><option value="4096">4 GB</option></select></label>
           <button id="start" class="primary">Start</button>
           <button id="stop">Stop</button>
+          <button id="delete">Delete</button>
         </div>
       </header>
 
@@ -639,9 +640,9 @@ function draw() {
   const stopped = v.state === "stopped", b = busy[v.name];
   $("name").textContent = v.name;
   $("state").textContent = v.error || (b || WORD[v.state]) + (v.pid ? `, process ${v.pid}` : "") + `, ${bytes(v.diskBytes || 0)} on disk`;
-  for (const id of ["cpusL", "memL", "start"]) $(id).hidden = !stopped;
+  for (const id of ["cpusL", "memL", "start", "delete"]) $(id).hidden = !stopped;
   $("stop").hidden = stopped;
-  $("start").disabled = !!b || !list.canBoot; $("stop").disabled = !!b || v.state !== "running";
+  $("delete").disabled = !!b; $("start").disabled = !!b || !list.canBoot; $("stop").disabled = !!b || v.state !== "running";
   $("start").title = list.canBoot ? "" : "No guest kernel found";
   $("mark").disabled = !!b || v.state === "starting";
 
@@ -729,6 +730,10 @@ function ask({ title, text = "", ok, working, fields = [], setup, run }) {
   setup?.(inputs, f.querySelector(".text"));
   d.showModal(); (Object.values(inputs)[0] || go).focus(); Object.values(inputs)[0]?.select?.();
 }
+$("delete").onclick = () => { const n = selected; ask({
+  title: `Delete ${n.replace(/\.vmtr$/, "")}?`, ok: "Move to Trash", working: "Deleting…", text: "Moves the VM's disk and all its snapshots to the Trash. You can put it back from there.",
+  run: () => api("POST", vmPath(n, "delete")),
+}); };
 const file = n => n.endsWith(".vmtr") ? n : n + ".vmtr";
 function free(base) { let i = 1, n; do n = `${base}-${i++}`; while (list.vms.some(v => v.name === n + ".vmtr")); return n; }
 

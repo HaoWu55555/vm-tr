@@ -23,6 +23,10 @@ struct MainView: View {
                         .accessibilityHidden(true)
                 }
                 .padding(.vertical, 2)
+                .contextMenu {
+                    Button(vm.state == .stopped ? "Move to Trash…" : "Move to Trash (stop the VM first)") { model.deleting = vm }
+                        .disabled(!model.canDelete(vm))
+                }
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 220)
             .safeAreaInset(edge: .bottom) {
@@ -48,6 +52,11 @@ struct MainView: View {
             case .snapshot: if let vm = model.selected { SnapshotSheet(model: model, vm: vm) }
             case .branch(let root): if let vm = model.selected { BranchSheet(model: model, vm: vm, root: root) }
             }
+        }
+        .confirmationDialog("Move \(model.deleting?.name.vmTitle ?? "") to the Trash?", isPresented: Binding(get: { model.deleting != nil }, set: { if !$0 { model.deleting = nil } }), presenting: model.deleting) { vm in
+            Button("Move to Trash", role: .destructive) { model.delete(vm) }
+        } message: { _ in
+            Text("This takes the VM's disk and all its snapshots. You can put it back from the Trash.")
         }
         .alert("That did not work", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK") {}

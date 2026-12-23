@@ -201,6 +201,8 @@ final class VmtrUI {
             try host.start(name, cpus: j["cpus"] as? Int ?? 2, memoryMB: j["memory"] as? Int ?? 1024)
         case ("POST", "stop"):
             try host.stop(name)
+        case ("POST", "delete"):
+            try host.delete(name)
         case ("POST", "mark"):
             try host.mark(name, as: j["name"] as? String ?? "")
         case ("POST", "branch"):
